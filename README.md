@@ -106,6 +106,10 @@ Please restart after flashing, to avoid touchscreen issues.
 |A7_AVG (AC RMS) |0x17| |2|LOW→HIGH|RMS ADC counts; 0xffff = unavailable in v2.2|
 |DISPLAY CONTROLLER      |0x18             |0x98              |1    |1 Byte                   |0x00=off, 0xFF=on                                                                          |
 |ALL PIXEL ON / OFF      |0x19             |0x99              |1    |1 Byte                   |0x00=off, 0x01=normal , 0xFF=on                                                                          |
+|PANEL VGH (test branch) |0x1A             |0x9A              |1    |1 Byte                   |ILI9806E page 1 reg 0x43: bit 7 clamp on, bits 3:0 level; default 0x84 = 12.5 V |
+|PANEL VGL (test branch) |0x1B             |0x9B              |1    |1 Byte                   |ILI9806E page 1 reg 0x44: bit 7 clamp on, bits 3:0 level; default 0x84 = -9.0 V |
+|PANEL VCOM (test branch)|0x1C             |0x9C              |1    |1 Byte                   |ILI9806E page 1 reg 0x53: 0x00-0xC9; default 0x77 = -1.675 V |
+|RESET CAUSE (test branch)|0x26            |                  |1    |1 Byte                   |MCUSR at start: 1 power-on, 2 external (reset pin / Pi GPIO11), 4 brown-out, 8 watchdog |
 |WATCHDOG                |0x20             |0xA0              |1    |1 Byte                   |0x00=off, 0x01=LED indication; hard-reset modes rejected                  |
 |RGB led control position|0x21             |0xA1              |1    |1 Byte                   |0x00=LOGO, 0x01=signal LED                                                                 |
 |LED_COUNT |0x22| |1|1 Byte|Number of addressable LEDs (v2.1+)|
@@ -267,6 +271,60 @@ module load-order workaround are not copied onto this different board.
 Protocol version stays `3`; no I2C register or command changed. The Zero panel
 initialization is unchanged. Host tests check the actual startup command/wait
 ordering; electrical display and cold/warm boot validation remains necessary.
+
+## Test branch `test/vgh-vgl-vcom`
+
+This branch is for display tests only; it is not used by any SHPI release.
+FW_VERSION stays `0x03`; the LCD init table is unchanged (`0x21=0x0D`,
+VGH/VGL/VCOM as in 2026.12.04-2).
+
+- `0x9A`/`0x9B`/`0x9C` write page 1 registers `0x43` (VGH), `0x44` (VGL) and
+  `0x53` (VCOM, `0x52` stays 0) of the running panel. Reads `0x1A`/`0x1B`/`0x1C`
+  return the last values sent. Values reset to the defaults at every AVR start.
+- Invalid values are rejected (inverted CRC): VGH/VGL with bits 6:4 set, VCOM
+  above `0xC9` (-2.700 V; datasheet 4.4.26 requires VCOM >= VCL + 0.3 V, VCL
+  is clamped to -3.0 V). Writes are also rejected until the startup init has
+  finished.
+- The registers are sent from the main loop, between current measurement
+  windows. The LCD chip select (PD4) is also the AL3050 backlight control,
+  so the backlight is re-initialized afterwards (as after `0x98`/`0x99`): it
+  briefly returns to full brightness and ramps back to the set level.
+- `0x26` returns the reset cause (MCUSR) captured before `main()`; `0` means
+  it was already cleared (for example by a bootloader that ran first). The
+  watchdog is now disabled at that point: after a watchdog reset it would
+  otherwise keep running with its 16 ms timeout and `setup()` could not finish.
+
+Voltages (page 1, datasheet ILI9806E V0.92):
+
+| Setting | VGH `0x9A` | VGL `0x9B` | VCOM `0x9C` |
+|---------|-----------|-----------|-------------|
+| current (HyperPixel 4.0 since 2020-07, HyperTouch 4.0) | `0x84` 12.5 V | `0x84` -9.0 V | `0x77` -1.675 V |
+| old One builds up to 2020-10-11, HyperPixel 4.0 until 2020-07 | `0x09` clamp off, ~16.8 V | `0x07` clamp off, ~-11.9 V | `0x6D` -1.550 V |
+
+VGH clamp levels: `0x80` 10.5 V to `0x8F` 18.0 V in 0.5 V steps. VGL clamp
+levels: `0x80` -7.0 V to `0x8F` -15.5 V (see datasheet 4.4.20; steps are not
+uniform). VCOM: `0x01` = -0.200 V, then -12.5 mV per step. The unclamped
+values follow from the charge pumps (`0x40`-`0x42`) and are not measured.
+
+With CRC enabled (default after the kernel driver probe), a write is
+`command value crc8(command, value)` (CRC-8, polynomial 0x07, init 0). The
+kernel driver owns address `0x2A`, hence `-f`:
+
+```sh
+crc8() { c=0; for b in "$@"; do c=$(( c ^ b )); i=0; while [ $i -lt 8 ]; do if [ $(( c & 0x80 )) -ne 0 ]; then c=$(( ((c << 1) ^ 0x07) & 0xff )); else c=$(( (c << 1) & 0xff )); fi; i=$(( i + 1 )); done; done; printf '0x%02x\n' "$c"; }
+one_panel() { i2cset -f -y 2 0x2A "$1" "$2" "$(crc8 "$1" "$2")" i; }
+
+# old voltage set
+one_panel 0x9A 0x09; one_panel 0x9B 0x07; one_panel 0x9C 0x6D
+# current voltage set
+one_panel 0x9A 0x84; one_panel 0x9B 0x84; one_panel 0x9C 0x77
+# read back
+i2cget -f -y 2 0x2A 0x1C
+```
+
+Precomputed CRCs: `0x9A 0x84 0xF6`, `0x9A 0x09 0x5C`, `0x9B 0x84 0xE3`,
+`0x9B 0x07 0x63`, `0x9C 0x77 0x5F`, `0x9C 0x6D 0x19`. Bus `2` is the One's AVR
+bus in the examples above; check with `i2cdetect` if it differs.
 
 ## DFU bootloader jump
 

@@ -1,6 +1,9 @@
 /*
  *  SHPI.one Basic Firmware v2.0
  *
+ *  TEST BRANCH test/vgh-vgl-vcom: panel VGH, VGL and VCOM adjustable over
+ *  I2C (0x9A/0x9B/0x9C), reset cause readable (0x26). Not a release build.
+ *
  *
  *
  * Basic Firmware for ATmega32u4 slave,  no radio module support included
@@ -68,6 +71,30 @@ volatile struct current_rms_accumulator current_window;
 static uint8_t crc, write_accepted, write_crc_mode, dfu_ack_sent;
 static uint8_t read_data[3], read_length, read_crc, read_position;
 
+/* Test branch: reset cause from MCUSR (PORF=1, EXTRF=2, BORF=4, WDRF=8,
+ * JTRF=16). Captured in .init3 before main; the watchdog is switched off
+ * there, because after a watchdog reset it would otherwise keep running with
+ * its 16 ms reset timeout and setup() (>0.5 s) could never finish.
+ */
+uint8_t reset_cause __attribute__((section(".noinit")));
+void get_mcusr(void) __attribute__((naked, used, section(".init3")));
+void get_mcusr(void)
+{
+    reset_cause = MCUSR;
+    MCUSR = 0;
+    wdt_disable();
+}
+
+/* Test branch: ILI9806E page 1 power registers, adjustable over I2C. */
+#define LCD_VGH_DEFAULT  0x84 /* 0x43: VGH clamp on, 12.5 V */
+#define LCD_VGL_DEFAULT  0x84 /* 0x44: VGL clamp on, -9.0 V */
+#define LCD_VCOM_DEFAULT 0x77 /* 0x53: VCOM -1.675 V (0x52 = 0) */
+/* Datasheet 4.4.26: VCOM >= VCL + 0.3 V; VCL is clamped to -3.0 V. */
+#define LCD_VCOM_MAX     0xC9 /* -2.700 V */
+static volatile uint8_t lcd_vgh = LCD_VGH_DEFAULT, lcd_vgl = LCD_VGL_DEFAULT;
+static volatile uint8_t lcd_vcom = LCD_VCOM_DEFAULT;
+static volatile uint8_t lcd_power_pending, lcd_ready;
+
 
 uint16_t data_lcd_shpi397[] =
 {
@@ -80,12 +107,12 @@ uint16_t data_lcd_shpi397[] =
 0x040,0x110,
 0x041,0x155,
 0x042,0x102,    
-0x043,0x184,
-0x044,0x184, 
+0x043,0x100 | LCD_VGH_DEFAULT,
+0x044,0x100 | LCD_VGL_DEFAULT,
 0x050,0x178,  
 0x051,0x178, 
 0x052,0x100,
-0x053,0x177,
+0x053,0x100 | LCD_VCOM_DEFAULT,
 0x057,0x160,
 0x060,0x107,
 0x061,0x100, 
@@ -331,6 +358,34 @@ void write_lcd(uint16_t data, uint8_t count)
 }
 
 
+static void write_lcd_page(uint8_t page)
+{
+    write_lcd(0x0FF, 9); write_lcd(0x1FF, 9); write_lcd(0x198, 9);
+    write_lcd(0x106, 9); write_lcd(0x104, 9); write_lcd(0x100 | page, 9);
+}
+
+/* Test branch: send changed power registers to the running panel. The
+ * registers are writable in Normal Mode/Sleep Out (datasheet 4.4.19, 4.4.20,
+ * 4.4.26). Interrupts stay off for about 0.25 ms, so the TWI display commands
+ * (0x98/0x99), which also drive the LCD lines, cannot interleave. PD4 is the
+ * LCD chip select and the AL3050 control line: re-initialize the backlight
+ * afterwards, like the display commands do.
+ */
+static void service_lcd_power(void)
+{
+    if (!lcd_power_pending || current_active) return;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        lcd_power_pending = 0;
+        write_lcd_page(1);
+        write_lcd(0x043, 9); write_lcd(0x100 | lcd_vgh, 9);
+        write_lcd(0x044, 9); write_lcd(0x100 | lcd_vgl, 9);
+        write_lcd(0x052, 9); write_lcd(0x100, 9);
+        write_lcd(0x053, 9); write_lcd(0x100 | lcd_vcom, 9);
+        write_lcd_page(0);
+        displaychange = 1;
+    }
+}
+
 void setup_lcd(void)
 {
     PORTD |= _BV(PD4);
@@ -441,7 +496,7 @@ static void current_stop(uint8_t fault)
 
 static uint8_t current_start(void)
 {
-    if (current_active || displaychange ||
+    if (current_active || displaychange || lcd_power_pending ||
         (newbllevel < 32 && newbllevel != bllevel)) return 0;
     /* Settle AVCC/channel after internal-temperature conversions and discard
      * one conversion. Only main owns the ADC between acquisition windows.
@@ -607,6 +662,18 @@ static uint8_t apply_write(uint8_t command, uint8_t value)
         display_pixels = value;
         displaychange = 1;
         break;
+    case 0x9a: /* Test branch: VGH, page 1 register 0x43 */
+    case 0x9b: /* Test branch: VGL, page 1 register 0x44 */
+        /* Only VGH_CLPEN/VGL_CLPEN (bit 7) and the level (bits 3:0) exist. */
+        if (!lcd_ready || (value & 0x70)) return 0;
+        if (command == 0x9a) lcd_vgh = value; else lcd_vgl = value;
+        lcd_power_pending = 1;
+        break;
+    case 0x9c: /* Test branch: VCOM, page 1 register 0x53 (0x52 stays 0) */
+        if (!lcd_ready || value > LCD_VCOM_MAX) return 0;
+        lcd_vcom = value;
+        lcd_power_pending = 1;
+        break;
     case 0xa0:
         /* Only off and the diagnostic LED watchdog are supported. */
         if (value > 1) return 0;
@@ -689,6 +756,10 @@ static void prepare_read(uint8_t command)
     case 0x25: value = current_status; break;
     case 0x18: value = display; break;
     case 0x19: value = display_pixels; break;
+    case 0x1a: value = lcd_vgh; break;
+    case 0x1b: value = lcd_vgl; break;
+    case 0x1c: value = lcd_vcom; break;
+    case 0x26: value = reset_cause; break;
     case 0x20: value = watchdog; break;
     case 0x21: value = led_position; break;
     case 0x22: value = LED_COUNT; break;
@@ -821,6 +892,7 @@ void setup(void)
 	OCR0A = 210;
 	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { isrtimer = 0; fanspin = 0; }
 	wdt_enable(WDTO_8S);
+	lcd_ready = 1;
 
 }
 
@@ -898,6 +970,7 @@ int main(void)
 
 		wdt_reset();
 		update_fan();
+        service_lcd_power();
         service_backlight();
         if (changeled) send_leds();
 

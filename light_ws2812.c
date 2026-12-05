@@ -43,7 +43,7 @@ void ws2812_sendarray(uint8_t *data,uint16_t datlen)
 // Timing in ns
 #define w_zeropulse   350
 #define w_onepulse    900
-#define w_totalperiod 120
+#define w_totalperiod 1250 /* 800 kHz: 20 CPU cycles at 16 MHz */
 
 // Fixed cycles used by the inner loop
 #define w_fixedlow    2

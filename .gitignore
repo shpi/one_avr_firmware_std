@@ -1,0 +1,9 @@
+# Build outputs; only main.hex is tracked.
+*.elf
+*.lss
+*.lst
+*.map
+*.o
+*.sym
+*.eep
+.dep/

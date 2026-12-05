@@ -18,10 +18,12 @@
  * License: GNU GPL
  */
 
-#define FW_VERSION  0x01
+#define FW_VERSION  0x03
+#define LED_COUNT 2
+#define FAN_SAMPLE_TICKS (F_CPU / 256UL / 2UL)
 #define I2C_ADDR 0x2A
 #define LCD_WRITE_DELAY 0.5
-#define LCD_WAIT 100
+#define LCD_WAIT 200
 #define ws2812_resettime  300
 #define ws2812_port D
 #define ws2812_pin  5
@@ -38,19 +40,41 @@
 #include <avr/interrupt.h>
 #include <stdint.h>
 #include <util/twi.h>
+#include <util/atomic.h>
 #include "light_ws2812.c"
 #include "light_ws2812.h"
+#include "current_rms.h"
 
-struct cRGB led[255];
-uint8_t displaychange = 0, jumptobootloader = 0, watchdog = 0x00, display = 0xFF, led_position = 0, crc_active = 0xFF, commandbyte = 0xFF,twdrbuffer, buffer_address,a7count = 0,count,bllevel = 31,newbllevel = 31,changeled,crc,i2cerror = 0, fanlevel= 254;
-uint16_t a0,a1,a2,a3,a4,a5,a7,a7avg,a7max,a7min,vcc,temp,rpm,fanspin,isrtimer,i2cbuffer = 0, watchi2c = 0;
+#define CURRENT_ADC_CHANNEL 9
+#define CURRENT_SAMPLE_TICKS (F_CPU / 8UL / 2000UL)
+#include "fan_control.h"
+
+/* State shared with interrupt handlers must be visible to both contexts. */
+volatile struct cRGB led[LED_COUNT];
+volatile uint8_t displaychange, jumptobootloader, watchdog, display = 0xff;
+volatile uint8_t display_pixels = 1, led_position, crc_active = 0xff;
+/* SHPI.one has the active-low heater switch on PE2. */
+volatile uint8_t heater_control_enabled = 0xff;
+volatile uint8_t commandbyte = 0xff, twdrbuffer, buffer_address = 0xff;
+volatile uint8_t bllevel = 31, newbllevel = 31, changeled, i2cerror, fanlevel = 254;
+volatile uint16_t freeram, a0, a1, a2, a3, a4, a5, a7, a7avg, vcc, temp, rpm, fanspin;
+volatile uint32_t isrtimer;
+static volatile struct fan_control fan_state = { .duty = FAN_AUTO_INITIAL_DUTY };
+static volatile uint8_t fan_generation;
+uint16_t watchi2c;
+volatile uint8_t current_status, current_active, current_ready;
+volatile struct current_rms_accumulator current_window;
+/* TWI transaction state is owned by the TWI ISR. */
+static uint8_t crc, write_accepted, write_crc_mode, dfu_ack_sent;
+static uint8_t read_data[3], read_length, read_crc, read_position;
+
 
 uint16_t data_lcd_shpi397[] =
 {
 
 0x0FF,0x1FF,0x198,0x106,0x104,0x101,
 0x008,0x110,
-0x021,0x10D,
+0x021,0x10D, /* DPL=0: data at rising PCLK; the Pi inverts PCLK (0x06F216). */
 0x030,0x102,
 0x031,0x100,
 0x040,0x110,
@@ -177,7 +201,71 @@ uint16_t data_lcd_shpi397[] =
 
 
 
-								 // set single wire brightness  AL3050
+								
+/* Publish only the completed sample; ADC conversion runs with IRQs enabled. */
+static void publish_sample(volatile uint16_t *target, uint16_t value)
+{
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { *target = value; }
+}
+
+/* Clear the pending flag before sending, so a new IRQ update stays pending. */
+static void send_leds(void)
+{
+    struct cRGB snapshot[LED_COUNT];
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        for (uint8_t i = 0; i < LED_COUNT; i++) {
+            snapshot[i].r = led[i].r;
+            snapshot[i].g = led[i].g;
+            snapshot[i].b = led[i].b;
+        }
+        changeled = 0;
+    }
+    ws2812_setleds(snapshot, LED_COUNT);
+}
+
+/* Called by the TWI ISR; running duty updates retain the stall timer. */
+static void set_fan_level(uint8_t value)
+{
+    OCR0A = fan_control_request(&fan_state, fanlevel, value);
+    if (value != fanlevel) {
+        fan_generation++;
+        if (value == 255 || fanlevel == 255) {
+            fanspin = 0;
+            isrtimer = 0;
+            rpm = 0;
+        }
+    }
+    fanlevel = value;
+}
+
+static void update_fan(void)
+{
+    uint32_t ticks = 0;
+    uint16_t pulses = 0;
+    uint8_t generation = 0;
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        if (isrtimer >= FAN_SAMPLE_TICKS) {
+            ticks = isrtimer;
+            pulses = fanspin;
+            generation = fan_generation;
+            isrtimer = 0;
+            fanspin = 0;
+        }
+    }
+    if (ticks) {
+        /* Two falling tach edges per revolution; use the actual elapsed time. */
+        uint64_t measured = (uint64_t)pulses * 30UL * (F_CPU / 256UL) / ticks;
+        uint16_t value = measured > UINT16_MAX ? UINT16_MAX : (uint16_t)measured;
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            /* Ignore an old-mode sample if TWI changed the request meanwhile. */
+            if (generation == fan_generation) {
+                rpm = value;
+                OCR0A = fan_control_tick(&fan_state, fanlevel, pulses, value, ticks);
+            }
+        }
+    }
+}
+
 void write_backlight(uint8_t data)
 {
 	uint8_t count = 8;
@@ -216,7 +304,6 @@ void init_backlight(void)		 // init AL3050 single wire dimming
 	PORTD |= _BV(PD4);
 	_delay_us(5);
 	bllevel = 31;
-	newbllevel = 31;
 }
 
 
@@ -246,18 +333,19 @@ void write_lcd(uint16_t data, uint8_t count)
 
 void setup_lcd(void)
 {
+    PORTD |= _BV(PD4);
+    _delay_us(5);
 
-	PORTD |= _BV(PD4);
-	_delay_us(5);
-
-	for(int x=0; x < sizeof(data_lcd_shpi397)/sizeof(uint16_t); x++ )
-	{
-
-		if (data_lcd_shpi397[x] == 0xffff)
-			{_delay_ms(LCD_WAIT);}
-			else { write_lcd(data_lcd_shpi397[x],9);}
-
-	}
+    for (uint16_t x = 0; x < sizeof(data_lcd_shpi397) / sizeof(uint16_t); x++) {
+        if (data_lcd_shpi397[x] == 0xffff) {
+            /* ILI9806E needs at least 120 ms after Sleep-Out. */
+            _delay_ms(LCD_WAIT);
+        } else {
+            write_lcd(data_lcd_shpi397[x], 9);
+        }
+    }
+    /* Finish Display-On settling before enabling the backlight. */
+    _delay_ms(LCD_WAIT);
 }
 
 
@@ -302,7 +390,12 @@ uint16_t readVcc(void)
 	while ((ADCSRA & _BV(ADSC)));// measuring
 	ADCSRA |= 1 << ADSC;
 	while ((ADCSRA & _BV(ADSC)));
-	return 1125300L / (ADCL | (ADCH<<8));
+	/* AVR requires ADCL to be read before ADCH. A zero sample is invalid. */
+    uint8_t low = ADCL;
+    uint8_t high = ADCH;
+    uint16_t sample = (uint16_t)low | ((uint16_t)high << 8);
+    uint32_t millivolts = sample ? 1125300UL / sample : 0;
+    return millivolts > UINT16_MAX ? 0 : (uint16_t)millivolts;
 }
 
 
@@ -323,7 +416,101 @@ uint16_t GetTemp(void)
 	ADCSRA |= _BV(ADSC);
 	while ((ADCSRA & _BV(ADSC)));
 
-	return (ADCL | (ADCH << 8));
+	uint8_t low = ADCL;
+    uint8_t high = ADCH;
+    return (uint16_t)low | ((uint16_t)high << 8);
+}
+
+
+/* Timer1 compare B triggers the ADC in hardware every 500 us. The next
+ * absolute compare is armed by ADC_vect, well before its deadline; Timer0
+ * remains dedicated to fan PWM/tach timing. No timer output pin is enabled.
+ */
+static void current_stop(uint8_t fault)
+{
+    TCCR1B = 0;
+    /* Abort any conversion on timeout and return ADC ownership to main. */
+    ADCSRA = _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0) | _BV(ADIF);
+    current_active = 0;
+    if (fault) {
+        current_window.clipped = 1;
+        current_status = CURRENT_RMS_FAULT;
+    }
+    current_ready = 1;
+}
+
+static uint8_t current_start(void)
+{
+    if (current_active || displaychange ||
+        (newbllevel < 32 && newbllevel != bllevel)) return 0;
+    /* Settle AVCC/channel after internal-temperature conversions and discard
+     * one conversion. Only main owns the ADC between acquisition windows.
+     */
+    (void)read_analog(CURRENT_ADC_CHANNEL);
+    current_rms_reset(&current_window);
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        TCCR1B = 0;
+        TCCR1A = 0;
+        TIMSK1 = 0;
+        TCNT1 = 0;
+        OCR1B = CURRENT_SAMPLE_TICKS;
+        TIFR1 = _BV(OCF1B);
+        ADCSRB = _BV(MUX5) | _BV(ADTS2) | _BV(ADTS0);
+        ADMUX = _BV(REFS0) | (CURRENT_ADC_CHANNEL - 8);
+        current_ready = 0;
+        current_active = 1;
+        /* Do not set ADSC: the first accepted sample must be timer-triggered. */
+        ADCSRA = _BV(ADEN) | _BV(ADATE) | _BV(ADIE) | _BV(ADIF) |
+                  _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
+        TCCR1B = _BV(CS11);
+    }
+    return 1;
+}
+
+ISR(ADC_vect)
+{
+    uint8_t low = ADCL;
+    uint16_t sample = (uint16_t)low | ((uint16_t)ADCH << 8);
+    if (!current_active) return;
+    a7 = sample;
+    current_rms_add(&current_window, sample);
+    /* 32 us margin covers scheduling/flag-clear instructions. A late handler
+     * must not silently turn this into unevenly spaced samples.
+     */
+    if ((uint16_t)(TCNT1 - OCR1B) >= CURRENT_SAMPLE_TICKS - 64U ||
+        current_window.clipped) {
+        current_stop(1);
+    } else if (current_window.count == CURRENT_RMS_SAMPLES) {
+        current_stop(0);
+    } else {
+        OCR1B += CURRENT_SAMPLE_TICKS;
+        /* W1C: the ADC trigger needs a new rising edge of this flag. */
+        TIFR1 = _BV(OCF1B);
+    }
+}
+
+/* Return nonzero while the ADC belongs to the timed acquisition. */
+static uint8_t current_poll(void)
+{
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+        /* Catch missing ADC interrupts too. Polling occurs about every 2 ms;
+         * signed subtraction is wrap-safe for this sub-16 ms deadline.
+         */
+        if (current_active && (int16_t)(TCNT1 - OCR1B) >
+                              (int16_t)(2U * CURRENT_SAMPLE_TICKS))
+            current_stop(1);
+    }
+    if (current_active) return 1;
+    if (current_ready) {
+        uint16_t result = current_rms_result(&current_window);
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+            a7avg = result;
+            current_status = result == CURRENT_RMS_INVALID ?
+                             CURRENT_RMS_FAULT : CURRENT_RMS_VALID;
+            current_ready = 0;
+        }
+    }
+    return 0;
 }
 
 
@@ -353,449 +540,235 @@ void I2C_init(uint8_t address)	 // setup ATmega as I2C slave
 
 ISR(PCINT0_vect)
 {
-	sei();
-	if (bit_is_clear(PINB, PB4)) fanspin++;
-}								 // counting VENT_RPM
-
+    if (bit_is_clear(PINB, PB4) && fanspin < UINT16_MAX) fanspin++;
+}
 
 ISR(TIMER0_OVF_vect)
 {
-	isrtimer++;
-}								 // reuse timer0 for counting VENT_RPM
+    if (isrtimer < UINT32_MAX) isrtimer++;
+}
 
+/* Return success only for an implemented command with a valid value. */
+static uint8_t apply_write(uint8_t command, uint8_t value)
+{
+    switch (command) {
+    case 0x87:
+        if (value > 31) return 0;
+        newbllevel = value;
+        break;
+    case 0x8d:
+        if (value != 0 && value != 0xff) return 0;
+        if (value) PORTC |= _BV(PC6); else PORTC &= ~_BV(PC6);
+        break;
+    case 0x8e:
+        if (value != 0 && value != 0xff) return 0;
+        if (value) PORTD |= _BV(PD7); else PORTD &= ~_BV(PD7);
+        break;
+    case 0x8f:
+        if (value != 0 && value != 0xff) return 0;
+        if (value) PORTB |= _BV(PB6); else PORTB &= ~_BV(PB6);
+        break;
+    case 0x90:
+        /* A timed Pi reset is not implemented; never accept a pretend pulse. */
+        if (value != 0 && value != 0xff) return 0;
+        if (value) PORTC |= _BV(PC7); else PORTC &= ~_BV(PC7);
+        break;
+    case 0x91:
+        if (!heater_control_enabled) return 0;
+        if (value != 0 && value != 0xff) return 0;
+        if (value) PORTE &= ~_BV(PE2); else PORTE |= _BV(PE2);
+        break;
+    case 0x92:
+        if (value != 0 && value != 1 && value != 0xff) return 0;
+        if (value) PORTB |= _BV(PB5); else PORTB &= ~_BV(PB5);
+        if (value == 1) { _delay_us(25); PORTB &= ~_BV(PB5); }
+        break;
+    case 0x93:
+        set_fan_level(value);
+        break;
+    case 0x94: case 0x95: case 0x96:
+        if (led_position >= LED_COUNT) return 0;
+        if (command == 0x94) led[led_position].r = value;
+        if (command == 0x95) led[led_position].g = value;
+        if (command == 0x96) led[led_position].b = value;
+        changeled = 1;
+        break;
+    case 0x98:
+        if (value != 0 && value != 0xff) return 0;
+        if (value) { write_lcd(0x029, 9); write_lcd(0x013, 9); } else { write_lcd(0x028, 9); }
+        display = value;
+        displaychange = 1;
+        break;
+    case 0x99:
+        if (value != 0 && value != 1 && value != 0xff) return 0;
+        if (value == 0xff) write_lcd(0x023, 9);
+        else if (value == 0) write_lcd(0x022, 9);
+        else { write_lcd(0x013, 9); }
+        display_pixels = value;
+        displaychange = 1;
+        break;
+    case 0xa0:
+        /* Only off and the diagnostic LED watchdog are supported. */
+        if (value > 1) return 0;
+        watchdog = value;
+        break;
+    case 0xa1:
+        if (value >= LED_COUNT) return 0;
+        led_position = value;
+        break;
+    case 0xa3:
+        if (value != 0 && value != 0xff) return 0;
+        if (value && !heater_control_enabled) {
+            PORTE &= ~_BV(PE2);
+            DDRE |= _BV(PE2);
+        } else if (!value) {
+            DDRE &= ~_BV(PE2);
+            PORTE &= ~_BV(PE2);
+        }
+        heater_control_enabled = value;
+        break;
+    case 0xfd:
+        if (value != 0xff) return 0;
+        /* With CRC enabled wait until the host receives our acknowledgement. */
+        if (!write_crc_mode) jumptobootloader = 1;
+        break;
+    case 0xfe:
+        if (value != 0 && value != 0xff) return 0;
+        crc_active = value;
+        break;
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+/* Called inside TWI ISR: no writer can interrupt the register snapshot. */
+static void prepare_read(uint8_t command)
+{
+    uint16_t value = 0;
+    uint8_t valid = 1;
+    read_length = 1;
+    read_position = 0;
+    switch (command) {
+    case 0x00: value = a0; read_length = 2; break;
+    case 0x01: value = a1; read_length = 2; break;
+    case 0x02: value = a2; read_length = 2; break;
+    case 0x03: value = a3; read_length = 2; break;
+    case 0x04: value = a4; read_length = 2; break;
+    case 0x05: value = a5; read_length = 2; break;
+    case 0x06: value = a7; read_length = 2; break;
+    case 0x07: value = bllevel; break;
+    case 0x08: value = rpm; read_length = 2; break;
+    case 0x09: value = vcc; read_length = 2; break;
+    case 0x0a: value = temp; read_length = 2; break;
+    case 0x0b: value = freeram; read_length = 2; break;
+    case 0x0c:
+        if (led_position >= LED_COUNT) { valid = 0; break; }
+        read_data[0] = led[led_position].r;
+        read_data[1] = led[led_position].g;
+        read_data[2] = led[led_position].b;
+        read_length = 3;
+        break;
+    case 0x0d: value = bit_is_set(PINC, PC6) ? 0xff : 0; break;
+    case 0x0e: value = bit_is_set(PIND, PD7) ? 0xff : 0; break;
+    case 0x0f: value = bit_is_set(PINB, PB6) ? 0xff : 0; break;
+    case 0x10: value = bit_is_set(PINC, PC7) ? 0xff : 0; break;
+    case 0x11: value = bit_is_set(PINE, PE2) ? 0 : 0xff; break;
+    case 0x12: value = bit_is_set(PINB, PB5) ? 0xff : 0; break;
+    case 0x13: value = fanlevel; break;
+    case 0x14: case 0x15: case 0x16:
+        if (led_position >= LED_COUNT) { valid = 0; break; }
+        if (command == 0x14) value = led[led_position].r;
+        if (command == 0x15) value = led[led_position].g;
+        if (command == 0x16) value = led[led_position].b;
+        break;
+    case 0x17:
+        value = (current_status & CURRENT_RMS_VALID) ? a7avg : CURRENT_RMS_INVALID;
+        read_length = 2;
+        break;
+    case 0x25: value = current_status; break;
+    case 0x18: value = display; break;
+    case 0x19: value = display_pixels; break;
+    case 0x20: value = watchdog; break;
+    case 0x21: value = led_position; break;
+    case 0x22: value = LED_COUNT; break;
+    case 0x23: value = heater_control_enabled; break;
+    case 0x24: value = fan_state.fault; break;
+    case 0x7e: value = crc_active; break;
+    case 0x7f: value = FW_VERSION; break;
+    default: valid = 0; value = 0xff; break;
+    }
+    if (read_length != 3) {
+        read_data[0] = value;
+        read_data[1] = value >> 8;
+    }
+    read_crc = _crc8_ccitt_update(0, command);
+    for (uint8_t i = 0; i < read_length; i++)
+        read_crc = _crc8_ccitt_update(read_crc, read_data[i]);
+    if (!valid) read_crc ^= 0xff;
+}
 
 ISR(TWI_vect)
 {
-
-	switch (TW_STATUS)
-	{
-
-		case TW_SR_SLA_ACK:
-
-			TWCR = (1 << TWIE) | (1 << TWINT) | (1 << TWEA) | (1 << TWEN);
-								 // set buffer pos undefined
-			buffer_address = 0xFF;
-			break;
-
-		case TW_SR_DATA_ACK:	 // received data from master
-
-			if (buffer_address == 0xFF)
-			{
-
-				commandbyte = TWDR;
-				if (crc_active)   crc = _crc8_ccitt_update(0, commandbyte);
-				buffer_address = 0;
-				i2cerror = 0;
-
-				switch (commandbyte)
-				{
-
-					case 0x00: i2cbuffer = a0; break;
-					case 0x01: i2cbuffer = a1; break;
-					case 0x02: i2cbuffer = a2; break;
-					case 0x03: i2cbuffer = a3; break;
-					case 0x04: i2cbuffer = a4; break;
-					case 0x05: i2cbuffer = a5; break;
-					case 0x06: i2cbuffer = a7; break;
-					case 0x08: i2cbuffer = rpm;break;
-					case 0x09: i2cbuffer = vcc; break;
-					case 0x0A: i2cbuffer = temp;break;
-					case 0x0B: i2cbuffer = freeRam(); break;
-					case 0x17: i2cbuffer = a7avg; break;
-
-				}
-			}
-			else
-			{
-
-				if (buffer_address == 0)
-				{
-					twdrbuffer = TWDR;
-					if (commandbyte == 0xFE) crc_active = twdrbuffer;
-					crc = _crc8_ccitt_update(crc,TWDR);
-
-				}
-
-				if ((crc_active && (buffer_address == 1) && (TWDR == crc)) ||   (!crc_active && buffer_address == 0) )
-				{
-
-					if (commandbyte == 0x87 ) {newbllevel = twdrbuffer;}
-								 // switch display controller on off
-					else if (commandbyte == 0x98 )
-					{
-						displaychange = 1; if (twdrbuffer == 0xFF)
-						{
-							write_lcd(0x029,9);write_lcd(0x013,9); display = 0xFF;
-						}
-						else
-						{
-							write_lcd(0x028,9); display = 0x00;
-						}
-					}
-								 // display white / black
-					else if (commandbyte == 0x99 )
-					{
-						displaychange = 1; if (twdrbuffer == 0xFF)
-						{
-							write_lcd(0x023,9);
-						}
-						else if (twdrbuffer == 0x00)
-						{
-							write_lcd(0x022,9);
-						}
-						else
-						{
-							write_lcd(0x013,9);
-						}
-					}
-								 //set Relais 1
-					else if (commandbyte == 0x8D )
-					{
-						if (twdrbuffer == 0xFF)
-						{
-							PORTC |= _BV(PC6);
-						}
-						else
-						{
-							PORTC &= ~_BV(PC6);
-						}
-					}
-								 //set Relais 2
-					else if (commandbyte == 0x8E )
-					{
-						if (twdrbuffer == 0xFF)
-						{
-							PORTD |= _BV(PD7);
-						}
-						else
-						{
-							PORTD &= ~_BV(PD7);
-						}
-					}
-								 //set Relais 3
-					else if (commandbyte == 0x8F )
-					{
-						if (twdrbuffer == 0xFF)
-						{
-							PORTB |= _BV(PB6);
-						}
-						else
-						{
-							PORTB &= ~_BV(PB6);
-						}
-					}
-								 //set D13
-					else if (commandbyte == 0x90 )
-					{
-						if (twdrbuffer == 0xFF)
-						{
-							PORTC |= _BV(PC7);
-						}
-						else
-						{
-							PORTC &= ~_BV(PC7);
-						}
-					}
-								 //set HWB ->Gasheater      (D13 on prototypes)
-					else if (commandbyte == 0x91 )
-					{
-						if (twdrbuffer == 0x00)
-						{
-							PORTE |=  (1<<2);
-						}
-						else
-						{
-							PORTE &= ~(1<<2);
-						}
-					}
-								 //set Buzzer
-					else if (commandbyte == 0x92 )
-					{
-						if (twdrbuffer == 0xFF)
-						{
-							PORTB |= _BV(PB5);
-						}
-						else if (twdrbuffer == 0x01)
-						{
-							PORTB |= _BV(PB5); twdrbuffer = 0x02;
-						}
-						else
-						{
-							PORTB &= ~_BV(PB5);twdrbuffer = 0x00;
-						}
-					}
-								 //set Vent
-					else if (commandbyte == 0x93 )
-					{
-						OCR0A = twdrbuffer;fanlevel = twdrbuffer;
-					}
-								 //set r color
-					else if (commandbyte == 0x94 )
-					{
-						led[led_position].r = twdrbuffer;changeled = 1;
-					}
-								 //set g color
-					else if (commandbyte == 0x95 )
-					{
-						led[led_position].g = twdrbuffer;changeled = 1;
-					}
-								 //set b color
-					else if (commandbyte == 0x96 )
-					{
-						led[led_position].b = twdrbuffer;changeled = 1;
-					}
-								 //jump to bootloader
-					else if (commandbyte == 0xFD )
-					{
-						if (twdrbuffer == 0xFF) jumptobootloader = 1;
-					}
-					else if (commandbyte == 0xA1 ) {led_position = twdrbuffer;}
-					else if (commandbyte == 0xA0 ) {watchdog = twdrbuffer;}
-					else {i2cerror++;}
-
-				}
-				else {i2cerror++;}
-
-				buffer_address++;
-
-			}
-			TWCR = (1<<TWIE) | (1<<TWINT) | (1<<TWEA) | (1<<TWEN);
-			if ((commandbyte == 0x92) & (twdrbuffer == 0x02)) {_delay_us(25); PORTB &= ~_BV(PB5);}
-			break;
-
-		case TW_ST_SLA_ACK:		 //  slave adressed
-		case TW_ST_DATA_ACK:
-
-			switch(commandbyte)
-			{
-
-				case 0x87:
-				case 0x8D:
-				case 0x8E:
-				case 0x8F:
-				case 0x90:
-				case 0x91:
-				case 0x92:
-				case 0x93:
-				case 0x94:
-				case 0x95:
-				case 0xA1:
-				case 0XA0:
-				case 0x96:  { TWDR = crc;  crc = 0xFF;}
-				break;
-
-				case 0x18:
-					if (buffer_address == 0)  {TWDR = display; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else     {TWDR = 0xFF; i2cerror++;}
-
-					break;
-
-				case 0x20:
-					if (buffer_address == 0)  {TWDR = watchdog; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else     {TWDR = 0xFF; i2cerror++;}
-
-					break;
-
-				case 0x21:
-					if (buffer_address == 0)  {TWDR = led_position; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else     {TWDR = 0xFF; i2cerror++;}
-
-					break;
-
-				case 0x14:
-					if (buffer_address == 0)  {TWDR = led[led_position].r; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else                           {TWDR = 0xFF;  i2cerror++;}
-					break;
-				case 0x15:
-					if (buffer_address == 0)  {TWDR = led[led_position].g; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else                           {TWDR = 0xFF;  i2cerror++;}
-					break;
-
-				case 0x16:
-					if (buffer_address == 0)  {TWDR = led[led_position].b; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else                           {TWDR = 0xFF;  i2cerror++;}
-					break;
-
-				case 0x00:
-				case 0x01:
-				case 0x02:
-				case 0x03:
-				case 0x04:
-				case 0x05:
-				case 0x06:
-				case 0x08:
-				case 0x09:
-				case 0x0A:
-				case 0x0B:
-				case 0x17:
-					if (buffer_address == 0) {TWDR = i2cbuffer & 0xFF; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (buffer_address == 1) {TWDR = i2cbuffer >> 8;   crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 2) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x0C:
-					if (buffer_address == 0)  {TWDR = led[led_position].r; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (buffer_address == 1)  {TWDR = led[led_position].g; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (buffer_address == 2)  {TWDR = led[led_position].b; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 3)  {TWDR = crc;}
-					else                           {TWDR = 0xFF;  i2cerror++;}
-					break;
-
-				case 0x0D:
-					if (buffer_address == 0)
-					{
-						if (bit_is_set(PINC,PC6))
-						{
-							TWDR = 0xFF;
-						}
-						else
-						{
-							TWDR = 0x00;
-						}
-						crc = _crc8_ccitt_update(crc,TWDR);
-					}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x0E:
-					if (buffer_address == 0)
-					{
-						if (bit_is_set(PIND,PD7))
-						{
-							TWDR = 0xFF;
-						}
-						else
-						{
-							TWDR = 0x00;
-						}
-						crc = _crc8_ccitt_update(crc,TWDR);
-					}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x0F:
-					if (buffer_address == 0)
-					{
-						if (bit_is_set(PINB,PB6))
-						{
-							TWDR = 0xFF;
-						}
-						else
-						{
-							TWDR = 0x00;
-						}
-						crc = _crc8_ccitt_update(crc,TWDR);
-					}
-					else if (crc_active && buffer_address == 1) { TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x10:
-					if (buffer_address == 0)
-					{
-						if (bit_is_set(PINC,PC7))
-						{
-							TWDR = 0xFF;
-						}
-						else
-						{
-							TWDR = 0x00;
-						}
-						crc = _crc8_ccitt_update(crc,TWDR);
-					}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x11:
-					if (buffer_address == 0)
-					{
-						if (bit_is_set(PINE,PE2))
-						{
-							TWDR = 0x00;
-						}
-						else
-						{
-							TWDR = 0xff;
-						}
-						crc = _crc8_ccitt_update(crc,TWDR);
-					}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; buffer_address = 0xFE; i2cerror++;}
-					break;
-
-				case 0x12:
-					if (buffer_address == 0)
-					{
-						if (bit_is_set(PINB,PB5))
-						{
-							TWDR = 0xFF;
-						}
-						else
-						{
-							TWDR = 0x00;
-						}
-						crc = _crc8_ccitt_update(crc,TWDR);
-					}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x13:
-					if (buffer_address == 0) {TWDR = OCR0A; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x7E:
-					if (buffer_address == 0) {TWDR = crc_active; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x7F:
-					if (buffer_address == 0) {TWDR = FW_VERSION; crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1) {TWDR = crc;}
-					else                          {TWDR = 0xFF; i2cerror++;}
-					break;
-
-				case 0x07:
-					if (buffer_address == 0)  {TWDR = bllevel; if (crc_active) crc = _crc8_ccitt_update(crc,TWDR);}
-					else if (crc_active && buffer_address == 1)  {TWDR = crc;}
-					else     {TWDR = 0xFF; i2cerror++;}
-
-					break;
-
-				default: TWDR = 0xFF;
-
-			}
-
-			_delay_us(10);
-
-			buffer_address++;
-			TWCR = (1<<TWIE) | (1<<TWINT) | (1<<TWEA) | (1<<TWEN);
-			break;
-
-		case TW_BUS_ERROR:
-			TWCR =   (1<<TWSTO)|(1<<TWIE) | (1<<TWINT) | (1<<TWEA) | (1<<TWEN);
-			break;
-
-			//case TW_SR_STOP:  TWCR |= (1<<TWINT)|(1<<TWEA)|(1<<TWEN);  break;
-
-		default:
-			TWCR = (1<<TWEN)|(1<<TWIE)|(1<<TWINT)| (1<<TWEA)|(0<<TWSTA)|(0<<TWSTO)|  (0<<TWWC);
-
-	}
-
+    switch (TW_STATUS) {
+    case TW_SR_SLA_ACK:
+        buffer_address = 0xff;
+        write_accepted = 0;
+        dfu_ack_sent = 0;
+        break;
+    case TW_SR_DATA_ACK:
+        if (buffer_address == 0xff) {
+            commandbyte = TWDR;
+            crc = _crc8_ccitt_update(0, commandbyte);
+            write_crc_mode = crc_active;
+            write_accepted = 0;
+            buffer_address = 0;
+            i2cerror = 0;
+            if (commandbyte < 0x80) prepare_read(commandbyte);
+        } else if (buffer_address == 0) {
+            twdrbuffer = TWDR;
+            crc = _crc8_ccitt_update(crc, twdrbuffer);
+            /* Keep the existing two-byte CRC bootstrap used by i2cset/probe. */
+            if (!write_crc_mode || commandbyte == 0xfe)
+                write_accepted = apply_write(commandbyte, twdrbuffer);
+            buffer_address = 1;
+        } else if (buffer_address == 1) {
+            if (write_crc_mode && commandbyte != 0xfe)
+                write_accepted = TWDR == crc && apply_write(commandbyte, twdrbuffer);
+            buffer_address = 2;
+        } else {
+            /* Saturate: an overlong write must not wrap into a new command. */
+            write_accepted = 0;
+        }
+        break;
+    case TW_ST_SLA_ACK:
+    case TW_ST_DATA_ACK:
+        if (commandbyte >= 0x80) {
+            /* A rejected write must never echo the expected success checksum. */
+            TWDR = write_accepted ? crc : (uint8_t)(crc ^ 0xff);
+            dfu_ack_sent = commandbyte == 0xfd && write_accepted;
+        } else if (read_position < read_length) {
+            TWDR = read_data[read_position++];
+        } else if (read_position == read_length) {
+            TWDR = read_crc;
+            read_position++;
+        } else {
+            TWDR = 0xff;
+        }
+        break;
+    case TW_ST_DATA_NACK:
+        if (dfu_ack_sent && write_accepted) jumptobootloader = 1;
+        dfu_ack_sent = 0;
+        break;
+    case TW_BUS_ERROR:
+        write_accepted = 0;
+        dfu_ack_sent = 0;
+        TWCR = _BV(TWSTO) | _BV(TWIE) | _BV(TWINT) | _BV(TWEA) | _BV(TWEN);
+        return;
+    default:
+        break;
+    }
+    TWCR = _BV(TWIE) | _BV(TWINT) | _BV(TWEA) | _BV(TWEN);
 }
 
 
@@ -829,7 +802,7 @@ void setup(void)
 	led[1].g = 255;
 	led[1].b = 255;
 
-	ws2812_setleds(led,2);
+	send_leds();
 
 	setup_lcd();
 
@@ -843,13 +816,33 @@ void setup(void)
 	led[1].g = 0;
 	led[1].b = 0;
 
-	ws2812_setleds(led,2);
+	send_leds();
 
 	OCR0A = 210;
+	ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { isrtimer = 0; fanspin = 0; }
 	wdt_enable(WDTO_8S);
 
 }
 
+
+/* Keep ADC completion interrupts out of the backlight pulse protocol.
+ * Only main starts acquisition, so inactive remains stable throughout this
+ * helper. Pending ramps finish between windows before current_start succeeds.
+ */
+static void service_backlight(void)
+{
+    if (current_active) return;
+    if (displaychange) {
+        ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { displaychange = 0; }
+        init_backlight();
+    }
+    if (newbllevel != bllevel && newbllevel < 32) {
+        if (newbllevel < bllevel) bllevel--;
+        else bllevel++;
+        write_backlight(0b01011000);
+        write_backlight(0b00011111 & bllevel);
+    }
+}
 
 int main(void)
 {
@@ -869,6 +862,7 @@ int main(void)
 			UCSR1B = 0;
 			_delay_ms(50);
     			EIMSK = 0; PCICR = 0; SPCR = 0; ACSR = 0; EECR = 0; ADCSRA = 0;
+			TCCR1B = 0; /* Stop the RMS sampling timer before entering DFU. */
     			TIMSK0 = 0; TIMSK1 = 0; TIMSK3 = 0; TIMSK4 = 0; UCSR1B = 0; TWCR = 0;
     			DDRB = 0; DDRC = 0; DDRD = 0; DDRE = 0; DDRF = 0; TWCR = 0;
     			PORTB = 0; PORTC = 0; PORTD = 0; PORTE = 0; PORTF = 0;
@@ -882,14 +876,14 @@ int main(void)
 
 			if (SCL_LINE)
 			{
-				watchi2c++;
+				if (watchi2c < UINT16_MAX) watchi2c++;
 			}
 			else
 			{
-				watchi2c = 0;led[0].r=0; led[0].g=0;led[0].b=0; ws2812_setleds(led,1);
+				watchi2c = 0;led[0].r=0; led[0].g=0;led[0].b=0; send_leds();
 			}
 
-			if (watchi2c > 10000) {led[0].r=255; led[0].g=255;led[0].b=0; ws2812_setleds(led,1);}
+			if (watchi2c > 10000) {led[0].r=255; led[0].g=255;led[0].b=0; send_leds();}
 		}
 
 		if (!SDA_LINE) {i2cerror++;}
@@ -903,71 +897,38 @@ int main(void)
 		}
 
 		wdt_reset();
-		if (isrtimer > 31250)	 // routine for calculate fan speed - timer is 64khz
-		{						 // 2 signals each turn
-			rpm = fanspin * 30;
-			fanspin = 0;
-			isrtimer = 0;
-			if (fanlevel == 254) //fan minimal auto
-			{
-				if (rpm > 1950) {OCR0A++;}
-				if (rpm < 1800) {OCR0A--;}
-			}
-		}
-		if (displaychange) {init_backlight(); displaychange = 0;}
+		update_fan();
+        service_backlight();
+        if (changeled) send_leds();
 
-		if (changeled)
-		{
-			ws2812_setleds(led,led_position+1);
-			changeled = 0;
-		}
+        if (current_poll()) {
+            /* Keep the established main-loop pacing while ADC ISR samples;
+             * loop-count watchdog/recovery and backlight ramps depend on it.
+             */
+            _delay_ms(2);
+            continue;
+        }
+        switch (adcselect) {
+        case 0: publish_sample(&a0, read_analog(7)); break;
+        case 1: publish_sample(&a1, read_analog(6)); break;
+        case 2: publish_sample(&a2, read_analog(5)); break;
+        case 3: publish_sample(&a3, read_analog(4)); break;
+        case 4: publish_sample(&a4, read_analog(1)); break;
+        case 5: publish_sample(&a5, read_analog(0)); break;
+        case 6: publish_sample(&vcc, readVcc()); break;
+        case 7: publish_sample(&freeram, freeRam()); break;
+        case 8: publish_sample(&temp, GetTemp()); break;
+        case 9:
+            if (!current_start()) {
+                /* Complete a pending brightness ramp at normal loop speed,
+                 * instead of allowing only one step per 200 ms window.
+                 */
+                _delay_ms(2);
+                continue;
+            }
+            break;
+        }
+        adcselect = adcselect == 9 ? 0 : adcselect + 1;
 
-		if (newbllevel != bllevel  && 0 <= newbllevel && newbllevel < 32)
-		{
-
-			if (newbllevel < bllevel)
-			{
-				bllevel--;
-			}
-			else
-			{
-				bllevel++;
-			}
-
-			write_backlight(0b01011000);
-			write_backlight(0b00011111 & bllevel);
-		}
-
-		if (adcselect < 10)
-		{
-			adcselect++;
-		}
-		else
-		{
-			adcselect = 0;
-		}
-
-		switch(adcselect)
-		{
-			case 0: a0 = read_analog(7);  break;
-			case 1: a1 = read_analog(6);  break;
-			case 2: a2 = read_analog(5);  break;
-			case 4: a3 = read_analog(4);  break;
-			case 5: a4 = read_analog(1);  break;
-			case 7: a5 = read_analog(0);  break;
-			case 8: vcc = readVcc();  break;
-			case 10: temp = GetTemp();   break;
-
-			default:			 //read A7 more frequently
-			{
-				a7 = read_analog(9);
-				if (a7 > a7max) a7max = a7;
-				if (a7 < a7min) a7min = a7;
-				a7count++;
-				if (a7count > 60) {a7avg = (a7max - ((a7max +  a7min)/ 2)) * 0.707 ; a7min = 1024; a7max = 0; a7count = 0;}
-				break;
-			}
-
-		}
 	}
 }
